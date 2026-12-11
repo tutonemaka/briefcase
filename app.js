@@ -3,7 +3,7 @@
    tasks, timesheets and replies as share links (WhatsApp, Messenger, email). */
 'use strict';
 
-const KEY = 'briefcase.v1';
+const KEY = 'briefcase.v2';
 const ACTS = [['Banking', '🏦'], ['Filing applications', '📝'], ['Collecting payments', '💵'], ['Errands', '🚗'], ['Buying supplies', '🛒'],
   ['Office filing', '🗂️'], ['Post & courier', '📮'], ['Reception & phones', '☎️'], ['Cleaning', '🧹'], ['Other', '•']];
 const CATEGORIES = ACTS.map(a => a[0]);
@@ -27,18 +27,229 @@ function moneyLine(m) {
 }
 const PRIORITY = { high: ['High', 'red'], normal: ['Normal', 'blue'], low: ['Low', ''] };
 
-/* ---------- storage ---------- */
+/* ---------- storage (this phone) ---------- */
+const SB_URL = 'https://idbvphxaayuvnrtonetu.supabase.co';
+const SB_KEY = 'sb_publishable_mWVBXOhJ12EujVapRckjyQ__QbcSgLa'; // publishable key: safe in the app; access is enforced by the database rules
 const blank = () => ({
-  role: null,
-  settings: { rate: 20, staffName: 'Vakaola Maka', bossName: 'Tutone Maka', pin: '' },
-  tasks: [], entries: [], submissions: [], timer: null, lastTasksSent: null
+  role: null, me: null,
+  settings: { rate: 20, staffName: 'Vakaola Maka', bossName: 'Tutone Maka' },
+  tasks: [], entries: [], submissions: [], timer: null,
+  base: {}, ver: {}, lastPull: null
 });
 let S;
-try { S = Object.assign(blank(), JSON.parse(localStorage.getItem(KEY) || localStorage.getItem('hourbird.v1') || '{}')); }
+try { S = Object.assign(blank(), JSON.parse(localStorage.getItem(KEY) || '{}')); }
 catch (e) { S = blank(); }
 S.settings = Object.assign(blank().settings, S.settings || {});
-function save() { try { localStorage.setItem(KEY, JSON.stringify(S)); } catch (e) { toast('Could not save: phone storage is full'); } }
+S.base = S.base || {}; S.ver = S.ver || {};
+function save() {
+  try { localStorage.setItem(KEY, JSON.stringify(S)); } catch (e) { toast('Could not save: phone storage is full'); }
+  scheduleSync();
+}
 if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
+
+/* ---------- sync with the office database ---------- */
+// Every task, work entry, timesheet and the settings are rows in one table. Each phone keeps a full copy,
+// sends its changes when it can, and pulls the other phone's changes. Works offline; catches up when back online.
+const sb = window.supabase ? window.supabase.createClient(SB_URL, SB_KEY, { auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: true } }) : null;
+const SYNC = { busy: false, again: false, timer: null, channel: null, state: 'idle', err: '' };
+const canon = v => Array.isArray(v) ? '[' + v.map(canon).join(',') + ']'
+  : v && typeof v === 'object' ? '{' + Object.keys(v).filter(k => v[k] !== undefined).sort().map(k => JSON.stringify(k) + ':' + canon(v[k])).join(',') + '}'
+  : JSON.stringify(v === undefined ? null : v);
+const COLL = { task: 'tasks', entry: 'entries', sub: 'submissions' };
+function localDocs() {
+  const out = {};
+  for (const [kind, arr] of Object.entries(COLL)) for (const o of S[arr]) out[kind + ':' + o.id] = { kind, id: o.id, data: o };
+  if (isBoss()) out['settings:main'] = { kind: 'settings', id: 'main', data: { rate: Number(S.settings.rate) || 20 } };
+  return out;
+}
+function pendingKeys() {
+  const L = localDocs(), keys = [];
+  for (const k in L) if (S.base[k] !== canon(L[k].data)) keys.push(k);
+  for (const k in S.base) if (!L[k] && !k.startsWith('settings:') && S.base[k] !== null) keys.push(k);
+  return keys;
+}
+function applyRow(row, force = false) {
+  const key = row.kind + ':' + row.id;
+  if (row.updated_at) S.ver[key] = row.updated_at;
+  if (row.kind === 'settings') { if (row.data && row.data.rate) S.settings.rate = Number(row.data.rate); S.base[key] = isBoss() ? canon({ rate: Number(row.data.rate) }) : canon(row.data); return; }
+  const arr = S[COLL[row.kind]]; if (!arr) return;
+  const i = arr.findIndex(o => o.id === row.id);
+  if (row.deleted) { if (i >= 0) arr.splice(i, 1); S.base[key] = null; return; }
+  const mine = i >= 0 ? arr[i] : null;
+  const dirty = !force && mine && S.base[key] !== canon(mine);
+  let next = row.data;
+  if (dirty) { // both phones changed it: keep the server's version, then re-apply the fields this phone changed
+    let base = {}; try { base = S.base[key] ? JSON.parse(S.base[key]) : {}; } catch (e) {}
+    next = Object.assign({}, row.data);
+    for (const f of new Set([...Object.keys(mine), ...Object.keys(base)])) if (canon(mine[f]) !== canon(base[f])) next[f] = mine[f];
+  }
+  next.id = row.id;
+  if (i >= 0) arr[i] = next; else arr.push(next);
+  S.base[key] = canon(row.data);
+}
+async function pushChanges() {
+  // Each change is saved only if the record has not changed on the server since this phone last saw it.
+  // Otherwise it is reported as a conflict: the caller pulls, merges and tries again.
+  const L = localDocs(), keys = pendingKeys(), conflicts = [];
+  for (const key of keys) {
+    const kind = key.split(':')[0], id = key.slice(key.indexOf(':') + 1), doc = L[key];
+    const data = doc ? doc.data : {}, deleted = !doc, ver = S.ver[key];
+    let res;
+    if (!ver) {
+      if (deleted) { delete S.base[key]; continue; }
+      res = await sb.from('docs').insert({ kind, id, data, deleted: false }).select('updated_at');
+      if (res.error && res.error.code === '23505') { conflicts.push(key); continue; }
+    } else {
+      res = await sb.from('docs').update({ data, deleted }).eq('kind', kind).eq('id', id).eq('updated_at', ver).select('updated_at');
+    }
+    if (res.error) {
+      if (/row-level security|permission/i.test(res.error.message)) { conflicts.push(key); continue; }
+      throw res.error;
+    }
+    if (!res.data || !res.data.length) { conflicts.push(key); continue; }
+    S.base[key] = deleted ? null : canon(data); S.ver[key] = res.data[0].updated_at;
+  }
+  return conflicts;
+}
+async function revertToServer(keys) {
+  // Changes the server keeps refusing (for example a timesheet only the employer may change) are undone on this phone.
+  for (const key of keys) {
+    const kind = key.split(':')[0], id = key.slice(key.indexOf(':') + 1);
+    const { data, error } = await sb.from('docs').select('kind,id,data,deleted,updated_at').eq('kind', kind).eq('id', id);
+    if (error) throw error;
+    if (data.length) applyRow(data[0], true);
+    else { const arr = S[COLL[kind]]; if (arr) { const i = arr.findIndex(o => o.id === id); if (i >= 0) arr.splice(i, 1); } delete S.base[key]; delete S.ver[key]; }
+  }
+  if (keys.length) toast('Some changes were not allowed and have been undone', 3500);
+}
+async function pullChanges() {
+  let changed = 0;
+  for (let page = 0; page < 50; page++) {
+    let q = sb.from('docs').select('kind,id,data,deleted,updated_at').order('updated_at', { ascending: true }).limit(500);
+    if (S.lastPull) q = q.gt('updated_at', S.lastPull);
+    const { data, error } = await q; if (error) throw error;
+    for (const row of data) { applyRow(row); S.lastPull = row.updated_at; changed++; }
+    if (data.length < 500) break;
+  }
+  return changed;
+}
+async function syncNow() {
+  if (!sb || !S.me || !navigator.onLine) { showSync(); return; }
+  if (SYNC.busy) { SYNC.again = true; return; }
+  SYNC.busy = true; SYNC.state = 'syncing'; showSync();
+  try {
+    let pulled = await pullChanges(), conflicts = [];
+    for (let round = 0; round < 3; round++) {
+      conflicts = await pushChanges();
+      pulled += await pullChanges();
+      if (!conflicts.length) break;
+    }
+    if (conflicts.length) { await revertToServer(conflicts); pulled++; }
+    try { localStorage.setItem(KEY, JSON.stringify(S)); } catch (e) {}
+    SYNC.state = 'ok'; SYNC.err = '';
+    if (pulled && !document.body.classList.contains('has-sheet')) render();
+  } catch (e) { SYNC.state = 'error'; SYNC.err = e.message || String(e); console.warn('Sync failed', e); }
+  SYNC.busy = false; showSync();
+  if (SYNC.again) { SYNC.again = false; syncNow(); }
+}
+function scheduleSync() { clearTimeout(SYNC.timer); SYNC.timer = setTimeout(syncNow, 700); showSync(); }
+function showSync() {
+  const n = $('#netStatus'); if (!n) return;
+  n.style.display = S.me ? '' : 'none';
+  const waiting = S.me ? pendingKeys().length : 0;
+  let txt = 'Synced', bg = '#ffffff22';
+  if (!navigator.onLine) { txt = waiting ? `Offline · ${waiting} waiting` : 'Offline'; bg = '#6b6f76'; }
+  else if (SYNC.state === 'syncing') txt = 'Syncing…';
+  else if (SYNC.state === 'error') { txt = 'Not synced'; bg = '#b3261e'; }
+  else if (waiting) txt = `${waiting} waiting`;
+  n.textContent = txt; n.style.background = bg; n.title = SYNC.err || '';
+}
+function listenLive() {
+  if (!sb || SYNC.channel) return;
+  SYNC.channel = sb.channel('briefcase-docs')
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'docs' }, () => scheduleSync())
+    .subscribe();
+}
+addEventListener('online', () => { showSync(); syncNow(); });
+addEventListener('offline', showSync);
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') syncNow(); });
+setInterval(() => { if (document.visibilityState === 'visible') syncNow(); }, 60000);
+
+/* ---------- sign in ---------- */
+async function loadMember(session) {
+  const email = (session.user.email || '').toLowerCase();
+  const { data, error } = await sb.from('members').select('email,role,name');
+  if (error) throw error;
+  const me = data.find(m => m.email.toLowerCase() === email);
+  if (!me) return null;
+  const boss = data.find(m => m.role === 'boss'), staff = data.find(m => m.role === 'staff');
+  if (S.me && S.me.email !== me.email) { const keep = S.timer; S = Object.assign(blank(), { timer: keep }); } // different person on this phone: start clean
+  S.me = { email: me.email, name: me.name }; S.role = me.role;
+  if (boss) S.settings.bossName = boss.name; if (staff) S.settings.staffName = staff.name;
+  return me;
+}
+async function startSession(session) {
+  try {
+    const me = await loadMember(session);
+    if (!me) { await sb.auth.signOut(); S.me = null; S.role = null; save(); render(); return toast('This email is not authorised for Briefcase'); }
+    save(); render(); listenLive(); syncNow();
+  } catch (e) { if (S.me) { render(); } else toast('Could not reach the office database. Check your internet.'); }
+}
+function signInView(mode = 'in') {
+  $('#tabs').innerHTML = ''; $('#whoLabel').textContent = '';
+  $('#view').innerHTML = `
+  <div class="welcome"><img src="icons/icon-192.png" alt=""><h2>Mālō e lelei</h2>
+    <p class="mute">${mode === 'up' ? 'Create your Briefcase login. Use the email Tutone registered for you.' : mode === 'reset' ? 'We will email you a link to set a new password.' : 'Sign in to Briefcase'}</p></div>
+  <form class="card" id="authForm" autocomplete="on">
+    <label for="aEmail">Email</label><input id="aEmail" type="email" autocomplete="username" required inputmode="email">
+    ${mode === 'reset' ? '' : `<label for="aPass">Password</label><input id="aPass" type="password" autocomplete="${mode === 'up' ? 'new-password' : 'current-password'}" minlength="8" required>`}
+    ${mode === 'up' ? '<p class="small mute">At least 8 characters.</p>' : ''}
+    <div class="btns"><button class="btn gold block" type="submit">${mode === 'up' ? 'Create login' : mode === 'reset' ? 'Send reset link' : 'Sign in'}</button></div>
+  </form>
+  <p class="small" style="text-align:center">${mode === 'in' ? '<a href="#" data-m="up">First time? Create your login</a> · <a href="#" data-m="reset">Forgot password</a>' : '<a href="#" data-m="in">Back to sign in</a>'}</p>
+  ${sb ? '' : '<p class="small" style="text-align:center;color:var(--red)">Connect to the internet once to sign in.</p>'}`;
+  document.querySelectorAll('[data-m]').forEach(a => a.onclick = e => { e.preventDefault(); signInView(a.dataset.m); });
+  $('#authForm').onsubmit = async e => {
+    e.preventDefault(); if (!sb) return toast('No internet connection');
+    const email = $('#aEmail').value.trim().toLowerCase(), pass = $('#aPass') ? $('#aPass').value : '';
+    const btn = e.submitter || $('#authForm button'); btn.disabled = true;
+    try {
+      if (mode === 'up') {
+        const { data, error } = await sb.auth.signUp({ email, password: pass, options: { emailRedirectTo: baseUrl() } });
+        if (error) throw error;
+        if (data.session) return startSession(data.session);
+        openSheet(`<h2>Check your email</h2><p>We sent a confirmation link to <b>${esc(email)}</b>. Open it on this phone, then come back and sign in.</p><div class="btns"><button class="btn gold block" onclick="closeSheet();signInView('in')">OK</button></div>`);
+      } else if (mode === 'reset') {
+        const { error } = await sb.auth.resetPasswordForEmail(email, { redirectTo: baseUrl() });
+        if (error) throw error;
+        toast('If that email is registered, a reset link is on its way');
+        signInView('in');
+      } else {
+        const { data, error } = await sb.auth.signInWithPassword({ email, password: pass });
+        if (error) throw error;
+        await startSession(data.session);
+      }
+    } catch (err) {
+      const m = err.message || '';
+      toast(/restricted|Database error/i.test(m) ? 'This email is not authorised for Briefcase'
+        : /Invalid login/i.test(m) ? 'Wrong email or password'
+        : /not confirmed/i.test(m) ? 'Please open the confirmation link in your email first'
+        : m || 'Something went wrong', 4000);
+    } finally { btn.disabled = false; }
+  };
+}
+function newPasswordSheet() {
+  openSheet(`<h2>Set a new password</h2><form id="npForm"><label for="np">New password</label><input id="np" type="password" autocomplete="new-password" minlength="8" required>
+    <div class="btns"><button class="btn gold block" type="submit">Save password</button></div></form>`);
+  $('#npForm').onsubmit = async e => { e.preventDefault();
+    const { error } = await sb.auth.updateUser({ password: $('#np').value });
+    if (error) return toast(error.message); closeSheet(); toast('Password updated'); };
+}
+async function signOut() {
+  if (pendingKeys().length && !confirm('Some changes have not reached the office database yet. Sign out anyway? They will be lost.')) return;
+  if (sb) await sb.auth.signOut().catch(() => {});
+  const keep = S.timer; S = Object.assign(blank(), { timer: keep }); save(); render();
+}
 
 /* ---------- helpers ---------- */
 const $ = (s, el = document) => el.querySelector(s);
@@ -76,130 +287,14 @@ function totals(entries) {
   return { minutes: m, spent, pay, total: pay + spent, deposit: sumKind('deposit'), collected: sumKind('collected'), fee: sumKind('fee') };
 }
 
-/* ---------- share codes ---------- */
-const b64u = buf => { let s = ''; const b = new Uint8Array(buf); for (let i = 0; i < b.length; i += 0x8000) s += String.fromCharCode.apply(null, b.subarray(i, i + 0x8000)); return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''); };
-const unb64u = str => { str = str.replace(/-/g, '+').replace(/_/g, '/'); while (str.length % 4) str += '='; const s = atob(str); const b = new Uint8Array(s.length); for (let i = 0; i < s.length; i++) b[i] = s.charCodeAt(i); return b; };
-async function encode(obj) {
-  const bytes = new TextEncoder().encode(JSON.stringify(obj));
-  if (window.CompressionStream) {
-    try {
-      const cs = new Blob([bytes]).stream().pipeThrough(new CompressionStream('deflate-raw'));
-      return 'Z' + b64u(await new Response(cs).arrayBuffer());
-    } catch (e) { /* fall through */ }
-  }
-  return 'J' + b64u(bytes);
-}
-async function decode(code) {
-  code = code.trim();
-  const m = code.match(/[#&]d=([A-Za-z0-9_-]+)/); if (m) code = m[1];
-  code = code.replace(/[^A-Za-z0-9_-]/g, '');
-  const kind = code[0], bytes = unb64u(code.slice(1));
-  let text;
-  if (kind === 'Z') {
-    if (!window.DecompressionStream) throw new Error('This phone browser is too old to open this code. Please update it.');
-    const ds = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
-    text = await new Response(ds).text();
-  } else if (kind === 'J') text = new TextDecoder().decode(bytes);
-  else throw new Error('Not a Briefcase code');
-  const obj = JSON.parse(text);
-  if (obj.app !== 'briefcase' && obj.app !== 'hourbird') throw new Error('Not a Briefcase code');
-  return obj;
-}
+/* ---------- small helpers ---------- */
 const baseUrl = () => location.href.split('#')[0].split('?')[0];
-
-async function shareFlow(packet, title, intro) {
-  const code = await encode(packet);
-  const link = baseUrl() + '#d=' + code;
-  const text = `${intro}\n\nOpen in Briefcase: ${link}`;
-  openSheet(`
-    <h2>${esc(title)}</h2>
-    <p class="mute small">Send this to ${esc(isBoss() ? staffFirst() : bossFirst())}. When it is opened, Briefcase adds it to their app. If the link does not open the app, they can tap <b>More → Import</b> and paste it.</p>
-    <div class="btns">
-      ${navigator.share ? '<button class="btn gold block" id="shNative">Share…</button>' : ''}
-      <a class="btn green block" target="_blank" rel="noopener" href="https://wa.me/?text=${encodeURIComponent(text)}">Send by WhatsApp</a>
-      <button class="btn ghost block" id="shCopy">Copy message</button>
-    </div>
-    <label>Code (${code.length.toLocaleString()} characters)</label>
-    <div class="code">${esc(code)}</div>
-    <div class="btns"><button class="btn ghost block" onclick="closeSheet()">Done</button></div>`);
-  const nb = $('#shNative'); if (nb) nb.onclick = () => navigator.share({ title, text }).catch(() => {});
-  $('#shCopy').onclick = () => copyText(text);
-}
 async function copyText(t) {
   try { await navigator.clipboard.writeText(t); toast('Copied'); }
   catch (e) { const ta = document.createElement('textarea'); ta.value = t; document.body.appendChild(ta); ta.select(); document.execCommand('copy'); ta.remove(); toast('Copied'); }
 }
-
-/* ---------- importing ---------- */
-async function importCode(code, fromLink = false) {
-  let p;
-  try { p = await decode(code); } catch (e) { toast(e.message || 'That code could not be read'); return false; }
-  if (!S.role) S.role = p.type === 'timesheet' ? 'boss' : 'staff';
-  if (p.type === 'tasks') {
-    if (isBoss()) { toast('This is a task list for the secretary\'s phone'); return false; }
-    if (p.settings) { S.settings.rate = p.settings.rate; S.settings.bossName = p.settings.bossName; S.settings.staffName = p.settings.staffName; }
-    let added = 0, changed = 0;
-    for (const t of p.tasks) {
-      const mine = S.tasks.find(x => x.id === t.id);
-      if (!mine) { if (!t.deleted) { S.tasks.push(Object.assign({ status: 'todo' }, t)); added++; } continue; }
-      if (t.deleted) { S.tasks = S.tasks.filter(x => x.id !== t.id); changed++; continue; }
-      if (t.bossUpdated > (mine.bossUpdated || 0)) {
-        Object.assign(mine, { title: t.title, act: t.act, notes: t.notes, due: t.due, priority: t.priority, bossUpdated: t.bossUpdated });
-        if (t.reopen && t.reopen > (mine.doneAt || 0)) { mine.status = 'todo'; mine.doneAt = null; }
-        changed++;
-      }
-    }
-    save(); render('tasks');
-    toast(`Tasks received: ${added} new${changed ? `, ${changed} updated` : ''}`);
-  } else if (p.type === 'timesheet') {
-    if (!isBoss()) { toast('This timesheet is for the employer\'s phone'); return false; }
-    const sub = p.submission;
-    const ex = S.submissions.find(s => s.id === sub.id);
-    if (ex) Object.assign(ex, sub, { status: ex.status === 'submitted' ? 'submitted' : ex.status });
-    else S.submissions.unshift(Object.assign(sub, { status: 'submitted', receivedAt: Date.now() }));
-    for (const u of p.taskUpdates || []) {
-      const t = S.tasks.find(x => x.id === u.id); if (!t) continue;
-      if ((u.updated || 0) >= (t.staffUpdated || 0)) Object.assign(t, { status: u.status, doneAt: u.doneAt, staffNote: u.staffNote, staffUpdated: u.updated });
-    }
-    save(); render('review'); openReview(sub.id);
-    toast('Timesheet received');
-  } else if (p.type === 'reply') {
-    if (isBoss()) { toast('This reply is for the secretary\'s phone'); return false; }
-    const sub = S.submissions.find(s => s.id === p.id);
-    if (!sub) { toast('That timesheet is not on this phone'); return false; }
-    Object.assign(sub, { status: p.status, reply: p.reply });
-    if (p.status === 'returned') {
-      for (const e of S.entries) if (e.submissionId === sub.id) e.submissionId = null;
-    }
-    if (p.settings) S.settings.rate = p.settings.rate;
-    save(); render('submit');
-    toast(p.status === 'paid' ? 'Payment recorded' : p.status === 'approved' ? 'Timesheet approved' : 'Timesheet returned for changes');
-  } else { toast('Unknown code'); return false; }
-  return true;
-}
-
 const standalone = () => matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
 const isIOS = () => /iphone|ipad|ipod/i.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
-
-async function checkHash() {
-  const m = location.hash.match(/d=([A-Za-z0-9_-]+)/);
-  if (!m) return;
-  const code = m[1];
-  history.replaceState(null, '', baseUrl());
-  if (isIOS() && !standalone()) {
-    // On iPhone the home screen app keeps its own storage, separate from Safari.
-    openSheet(`
-      <h2>Open this in your Briefcase app</h2>
-      <p>On iPhone, the Briefcase app on your home screen keeps its own records, separate from Safari.</p>
-      <ol><li>Tap <b>Copy code</b>.</li><li>Open <b>Briefcase</b> from your home screen.</li><li>Tap <b>More → Import</b>, then <b>Paste</b>.</li></ol>
-      <div class="btns"><button class="btn gold block" id="cpy">Copy code</button>
-      <button class="btn ghost block" id="here">I don't have the app yet. Use Safari</button></div>`);
-    $('#cpy').onclick = () => copyText(code);
-    $('#here').onclick = async () => { closeSheet(); await importCode(code, true); };
-    return;
-  }
-  await importCode(code, true);
-}
 
 /* ---------- navigation ---------- */
 const TABS = {
@@ -208,7 +303,7 @@ const TABS = {
 };
 let current = null;
 function render(tab) {
-  if (!S.role) { $('#tabs').innerHTML = ''; $('#whoLabel').textContent = ''; return welcome(); }
+  if (!S.role || !S.me) return signInView();
   const tabs = TABS[S.role];
   if (!tab || !tabs.some(t => t[0] === tab)) tab = current && tabs.some(t => t[0] === current) ? current : tabs[0][0];
   current = tab;
@@ -217,21 +312,6 @@ function render(tab) {
   $('#tabs').querySelectorAll('button').forEach(b => b.onclick = () => render(b.dataset.tab));
   VIEWS[tab]();
   window.scrollTo(0, 0);
-}
-
-function welcome() {
-  $('#view').innerHTML = `
-  <div class="welcome">
-    <img src="icons/icon-192.png" alt="">
-    <h2>Mālō e lelei</h2>
-    <p class="mute">Who will use Briefcase on this phone?</p>
-  </div>
-  <button class="btn block" id="asBoss" style="margin-bottom:10px">I am the employer (${esc(S.settings.bossName)})</button>
-  <button class="btn gold block" id="asStaff">I am the secretary (${esc(S.settings.staffName)})</button>
-  <p class="mute small" style="text-align:center;margin-top:18px">Already have a code from the other phone? <a href="#" id="wImp">Import it</a></p>`;
-  $('#asBoss').onclick = () => { S.role = 'boss'; save(); render(); };
-  $('#asStaff').onclick = () => { S.role = 'staff'; save(); render(); };
-  $('#wImp').onclick = e => { e.preventDefault(); importSheet(); };
 }
 
 /* ---------- tasks (both roles) ---------- */
@@ -250,7 +330,7 @@ function taskCard(t) {
         ${t.due ? `<span class="tag ${overdue ? 'red' : ''}">Due ${fmtDate(t.due)}</span>` : ''}
         ${done ? `<span class="tag green">Done${t.doneAt ? ' ' + fmtDate(todayISO(new Date(t.doneAt)), false) : ''}</span>` : ''}
         ${logged && !isBoss() ? `<span class="tag">${fmtHrs(logged)} logged</span>` : ''}
-        ${isBoss() && !t.deleted && (t.bossUpdated || 0) > (S.lastTasksSent || 0) ? '<span class="tag amber">Not sent yet</span>' : ''}
+        ${S.base['task:' + t.id] !== canon(t) ? '<span class="tag amber">Waiting to sync</span>' : ''}
       </div>
       ${t.staffNote ? `<div class="small" style="margin-top:6px">💬 ${esc(t.staffNote)}</div>` : ''}
     </div></div>`;
@@ -274,22 +354,19 @@ function viewTasks() {
   const open = sortTasks(live.filter(t => t.status !== 'done'));
   const done = sortTasks(live.filter(t => t.status === 'done')).sort((a, b) => (b.doneAt || 0) - (a.doneAt || 0)).slice(0, 30);
   if (isBoss()) {
-    const unsent = S.tasks.filter(t => (t.bossUpdated || 0) > (S.lastTasksSent || 0)).length;
     $('#view').innerHTML = `
       <div class="row between"><h2>To-do list for ${esc(staffFirst())}</h2></div>
       <div class="btns" style="margin-top:0;margin-bottom:12px">
         <button class="btn gold grow" id="addT">+ New task</button>
-        <button class="btn grow" id="sendT">Send to ${esc(staffFirst())}${unsent ? ` (${unsent})` : ''}</button>
       </div>
       ${open.length ? open.map(taskCard).join('') : '<div class="empty">No open tasks. Tap <b>+ New task</b>.</div>'}
       ${done.length ? `<h3>Done</h3>${done.map(taskCard).join('')}` : ''}
-      <p class="mute small">Ticks and comments from ${esc(staffFirst())} arrive with her Friday timesheet.</p>`;
+      <p class="mute small">New tasks appear on ${esc(staffFirst())}'s phone as soon as both phones are online, and her ticks and notes show up here.</p>`;
     $('#addT').onclick = () => taskForm();
-    $('#sendT').onclick = sendTasks;
   } else {
     $('#view').innerHTML = `
       <h2>My tasks</h2>
-      ${open.length ? open.map(taskCard).join('') : `<div class="empty">No tasks yet.<br>When ${esc(bossFirst())} sends you a task list, open the link and it appears here.</div>`}
+      ${open.length ? open.map(taskCard).join('') : `<div class="empty">No tasks yet.<br>Tasks from ${esc(bossFirst())} appear here automatically.</div>`}
       ${done.length ? `<h3>Done</h3>${done.map(taskCard).join('')}` : ''}`;
   }
   bindTaskCards();
@@ -329,22 +406,12 @@ function taskForm(id) {
     const data = { title, act: tAct || $('#tActs').dataset.guess || '', notes: $('#tNotes').value.trim(), due: $('#tDue').value, priority: $('#tPri').value, bossUpdated: now };
     if (id) { Object.assign(t, data); if ($('#tReopen') && $('#tReopen').checked) { t.reopen = now; t.status = 'todo'; t.doneAt = null; } }
     else S.tasks.push(Object.assign({ id: uid(), created: now, status: 'todo' }, data));
-    save(); closeSheet(); render('tasks'); toast('Saved. Tap Send when your list is ready');
+    save(); closeSheet(); render('tasks'); toast(navigator.onLine ? 'Saved' : 'Saved. It will reach her phone when you are back online');
   };
   if (id) $('#tDel').onclick = () => {
-    if (!confirm('Delete this task? It will also be removed from her list next time you send.')) return;
-    t.deleted = true; t.bossUpdated = Date.now(); save(); closeSheet(); render('tasks');
+    if (!confirm('Delete this task? It is also removed from her list.')) return;
+    S.tasks = S.tasks.filter(x => x.id !== id); save(); closeSheet(); render('tasks');
   };
-}
-
-function sendTasks() {
-  const list = S.tasks.map(t => t.deleted ? { id: t.id, deleted: true } :
-    { id: t.id, title: t.title, act: t.act, notes: t.notes, due: t.due, priority: t.priority, created: t.created, bossUpdated: t.bossUpdated, reopen: t.reopen });
-  if (!list.length) return toast('Add a task first');
-  const openCount = S.tasks.filter(t => !t.deleted && t.status !== 'done').length;
-  S.lastTasksSent = Date.now(); save();
-  shareFlow({ app: 'briefcase', v: 1, type: 'tasks', sent: Date.now(), settings: { rate: S.settings.rate, bossName: S.settings.bossName, staffName: S.settings.staffName }, tasks: list },
-    'Send task list', `Mālō e lelei ${staffFirst()}, here is your task list (${openCount} open).`).then(() => render('tasks'));
 }
 
 function staffTaskSheet(id) {
@@ -716,21 +783,13 @@ function viewSubmit() {
       const sub = { id, created: Date.now(), staffName: S.settings.staffName, rate: S.settings.rate, from: pending[0].date, to: pending[pending.length - 1].date,
         entries: pending.map(e => Object.assign({}, withTaskTitle(e), { submissionId: undefined })), totals: t, status: 'submitted' };
       for (const e of pending) e.submissionId = id;
-      S.submissions.push(sub); save();
-      sendSubmission(sub);
+      S.submissions.push(sub); save(); render('submit');
+      toast(navigator.onLine ? `Sent to ${bossFirst()}` : `Saved. It will reach ${bossFirst()} when you are back online`, 3500);
     };
   }
   document.querySelectorAll('[data-sub]').forEach(c => c.onclick = () => staffSubSheet(c.dataset.sub));
 }
 function withTaskTitle(e) { const t = e.taskId && S.tasks.find(x => x.id === e.taskId); return Object.assign({}, e, { taskTitle: t ? t.title : '' }); }
-function sendSubmission(sub) {
-  const since = Math.max(0, ...S.submissions.filter(s => s.id !== sub.id).map(s => s.created));
-  const taskUpdates = S.tasks.filter(t => (t.staffUpdated || 0) > 0).map(t => ({ id: t.id, status: t.status, doneAt: t.doneAt, staffNote: t.staffNote || '', updated: t.staffUpdated }));
-  const done = S.tasks.filter(t => t.status === 'done' && (t.doneAt || 0) > since).length;
-  shareFlow({ app: 'briefcase', v: 1, type: 'timesheet', submission: sub, taskUpdates }, 'Send timesheet',
-    `Mālō e lelei ${bossFirst()}, here is my timesheet for ${fmtDate(sub.from, false)} to ${fmtDate(sub.to, false)}: ${(sub.totals.minutes / 60).toFixed(2)} hours, ${money(sub.totals.total)} total${done ? `. ${done} task${done > 1 ? 's' : ''} done` : ''}.`)
-    .then(() => render('submit'));
-}
 function staffSubSheet(id) {
   const s = S.submissions.find(x => x.id === id);
   openSheet(`
@@ -742,10 +801,8 @@ function staffSubSheet(id) {
     ${timesheetTable(s.entries)}
     ${totalsBlock(s.totals, s.rate)}
     <div class="btns">
-      ${s.status === 'submitted' ? '<button class="btn gold grow" id="resend">Send again</button>' : ''}
       <button class="btn ghost grow" onclick="closeSheet()">Close</button>
     </div>`);
-  if ($('#resend')) $('#resend').onclick = () => { closeSheet(); sendSubmission(s); };
 }
 
 /* ---------- employer: review ---------- */
@@ -792,7 +849,6 @@ function openReview(id) {
         ${s.status === 'submitted' || s.status === 'approved' ? `<button class="btn red grow" id="rBack">Send back to fix</button>` : ''}
       </div>
       <div class="btns">
-        ${s.status !== 'submitted' ? `<button class="btn gold grow" id="rResend">Send reply again</button>` : ''}
         <button class="btn ghost grow" id="rPrint">Print / PDF</button>
         <button class="btn ghost grow" onclick="closeSheet()">Close</button>
       </div>
@@ -802,107 +858,70 @@ function openReview(id) {
     s.status = status;
     s.reply = Object.assign({}, s.reply, { note, at: Date.now() });
     if (status === 'paid') Object.assign(s.reply, { paidAmount: parseFloat($('#rAmt').value) || 0, paidOn: $('#rDate').value, method: $('#rHow').value });
-    save(); closeSheet(); render('review'); sendReply(s);
+    if (status === 'returned') for (const e of S.entries) if (e.submissionId === s.id) e.submissionId = null;
+    save(); closeSheet(); render('review');
+    toast({ paid: 'Marked paid', approved: 'Approved', returned: `Sent back to ${staffFirst()}` }[status]);
   };
   if ($('#rPaid')) $('#rPaid').onclick = () => reply('paid');
   if ($('#rOk')) $('#rOk').onclick = () => reply('approved');
   if ($('#rBack')) $('#rBack').onclick = () => { if (!$('#rNote').value.trim()) return toast('Write a note saying what to fix'); reply('returned'); };
-  if ($('#rResend')) $('#rResend').onclick = () => { s.reply = Object.assign({}, s.reply, { note: $('#rNote').value.trim() }); save(); closeSheet(); sendReply(s); };
   $('#rPrint').onclick = () => window.print();
 }
-function sendReply(s) {
-  const words = { paid: `Your timesheet for ${fmtDate(s.from, false)} to ${fmtDate(s.to, false)} is approved and paid (${money(s.reply.paidAmount)}).`,
-    approved: `Your timesheet for ${fmtDate(s.from, false)} to ${fmtDate(s.to, false)} is approved.`,
-    returned: `Please fix your timesheet for ${fmtDate(s.from, false)} to ${fmtDate(s.to, false)} and send it again.` }[s.status];
-  shareFlow({ app: 'briefcase', v: 1, type: 'reply', id: s.id, status: s.status, reply: s.reply, settings: { rate: S.settings.rate } },
-    'Send reply', `${staffFirst()}, ${words}${s.reply.note ? ' ' + s.reply.note : ''}`);
-}
-
 /* ---------- more ---------- */
-function importSheet() {
-  openSheet(`<h2>Import</h2>
-    <p class="small mute">Paste the link or code you were sent.</p>
-    <textarea id="impTxt" placeholder="https://…#d=Z…"></textarea>
-    <div class="btns">
-      ${navigator.clipboard && navigator.clipboard.readText ? '<button class="btn ghost grow" id="impPaste">Paste</button>' : ''}
-      <button class="btn gold grow" id="impGo">Import</button>
-      <button class="btn ghost" onclick="closeSheet()">Cancel</button>
-    </div>`);
-  if ($('#impPaste')) $('#impPaste').onclick = async () => { try { $('#impTxt').value = await navigator.clipboard.readText(); } catch (e) { toast('Long-press the box and choose Paste'); } };
-  $('#impGo').onclick = async () => { const v = $('#impTxt').value; if (!v.trim()) return; closeSheet(); await importCode(v); };
-}
 function viewMore() {
+  const waiting = pendingKeys().length;
   $('#view').innerHTML = `
     <h2>More</h2>
     <div class="card">
-      <button class="btn gold block" id="mImp">Import a link or code</button>
-      <p class="small mute" style="margin-bottom:0">Use this if a link from ${esc(isBoss() ? staffFirst() : bossFirst())} opened in the browser instead of the app.</p>
+      <b>${esc(S.me.name)}</b> <span class="tag">${isBoss() ? 'Employer' : 'Secretary'}</span>
+      <div class="small mute">${esc(S.me.email)}</div>
+      <div class="small" style="margin-top:8px">${!navigator.onLine ? 'Offline. ' : ''}${waiting ? `${waiting} change${waiting > 1 ? 's' : ''} waiting to sync.` : 'Everything is synced.'}${SYNC.state === 'error' ? ' Last sync failed: ' + esc(SYNC.err) : ''}</div>
+      <div class="btns"><button class="btn ghost grow" id="mSync">Sync now</button><button class="btn ghost grow" id="mOut">Sign out</button></div>
     </div>
     <div class="card">
-      <b>Settings</b>
-      <label>Hourly rate (T$)</label><input type="number" step="0.5" id="mRate" value="${S.settings.rate}" ${isBoss() ? '' : 'disabled'}>
-      ${isBoss() ? '' : `<p class="small mute">Set by ${esc(bossFirst())}. It updates when he sends tasks or a reply.</p>`}
-      <div class="grid2">
-        <div><label>Employer</label><input id="mBoss" value="${esc(S.settings.bossName)}" ${isBoss() ? '' : 'disabled'}></div>
-        <div><label>Secretary</label><input id="mStaff" value="${esc(S.settings.staffName)}" ${isBoss() ? '' : 'disabled'}></div>
-      </div>
-      ${isBoss() ? `<label>Employer PIN (stops this phone being switched to the secretary view)</label><input id="mPin" inputmode="numeric" maxlength="6" value="${esc(S.settings.pin)}" placeholder="Optional">
-      <div class="btns"><button class="btn block" id="mSave">Save settings</button></div>` : ''}
+      <b>Pay rate</b>
+      <label for="mRate">Hourly rate (T$)</label><input type="number" step="0.5" min="1" id="mRate" value="${esc(S.settings.rate)}" ${isBoss() ? '' : 'disabled'}>
+      ${isBoss() ? '<div class="btns"><button class="btn block" id="mSave">Save rate</button></div><p class="small mute">Applies to timesheets she submits from now on.</p>' : `<p class="small mute">Set by ${esc(bossFirst())}.</p>`}
     </div>
     <div class="card">
-      <b>Backup</b>
-      <p class="small mute">Your records are kept only on this phone. Save a backup file now and then, for example to Google Drive.</p>
-      <div class="btns"><button class="btn ghost grow" id="mExp">Save backup</button><button class="btn ghost grow" id="mRes">Restore backup</button>
-      ${isBoss() ? '' : '<button class="btn ghost grow" id="mCsv">Export log (CSV)</button>'}</div>
-      <input type="file" id="mFile" accept=".json,application/json" class="hidden">
+      <b>Copies for your records</b>
+      <p class="small mute">Everything is kept in the office database and on this phone. You can also save a copy.</p>
+      <div class="btns"><button class="btn ghost grow" id="mExp">Save a copy (JSON)</button><button class="btn ghost grow" id="mCsv">Work log (CSV)</button></div>
     </div>
     <div class="card">
       <b>Install</b>
       <p class="small mute" style="margin-bottom:0">${isIOS() ? 'In Safari, tap Share, then Add to Home Screen.' : 'In Chrome, tap ⋮, then Add to Home screen or Install app.'} After that it opens like an app and works with no internet.</p>
     </div>
-    <div class="btns"><button class="btn ghost block" id="mSwitch">Switch to ${isBoss() ? 'secretary' : 'employer'} view</button></div>
     <p class="small mute" style="text-align:center">Briefcase · Semper Fidelis Pacific</p>`;
-  $('#mImp').onclick = importSheet;
+  $('#mSync').onclick = () => { if (!navigator.onLine) return toast('No internet connection'); syncNow().then(() => render('more')); };
+  $('#mOut').onclick = signOut;
   if (isBoss()) $('#mSave').onclick = () => {
-    S.settings.rate = parseFloat($('#mRate').value) || 20; S.settings.bossName = $('#mBoss').value.trim() || 'Employer';
-    S.settings.staffName = $('#mStaff').value.trim() || 'Secretary'; S.settings.pin = $('#mPin').value.trim();
-    save(); render('more'); toast('Saved. New rate applies to timesheets she submits after your next send');
+    const r = parseFloat($('#mRate').value); if (!(r > 0)) return toast('Enter a rate above zero');
+    S.settings.rate = r; save(); render('more'); toast('Rate saved');
   };
-  $('#mExp').onclick = () => {
-    const blob = new Blob([JSON.stringify(S, null, 1)], { type: 'application/json' });
-    const a = document.createElement('a'); a.href = URL.createObjectURL(blob);
-    a.download = `briefcase-backup-${isBoss() ? 'employer' : 'secretary'}-${todayISO()}.json`; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 2000);
-  };
-  $('#mRes').onclick = () => $('#mFile').click();
-  $('#mFile').onchange = async ev => {
-    const f = ev.target.files[0]; if (!f) return;
-    try { const d = JSON.parse(await f.text()); if (!d.settings || !Array.isArray(d.entries)) throw 0;
-      if (!confirm('Replace everything on this phone with this backup?')) return;
-      S = Object.assign(blank(), d); save(); render(); toast('Backup restored');
-    } catch (e) { toast('That is not a Briefcase backup file'); }
-  };
-  if ($('#mCsv')) $('#mCsv').onclick = () => {
+  const dl = (blob, name) => { const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 2000); };
+  $('#mExp').onclick = () => dl(new Blob([JSON.stringify({ tasks: S.tasks, entries: S.entries, submissions: S.submissions, settings: S.settings }, null, 1)], { type: 'application/json' }), `briefcase-copy-${todayISO()}.json`);
+  $('#mCsv').onclick = () => {
     const rows = [['Date', 'Start', 'Finish', 'Hours', 'Type', 'Task', 'Description', 'Money', 'Amount (T$)', 'Who / where', 'Reference', 'Submitted']];
     for (const e of S.entries.slice().sort((a, b) => a.date.localeCompare(b.date) || a.start.localeCompare(b.start))) {
       const w = withTaskTitle(e); rows.push([e.date, e.start, e.end, (e.minutes / 60).toFixed(2), e.category, w.taskTitle, e.description, e.money ? MONEY[e.money.kind][1] : '', e.money ? e.money.amount : '', e.money ? e.money.party || '' : '', e.money ? e.money.ref || '' : '', e.submissionId ? 'Yes' : 'No']);
     }
-    const csv = rows.map(r => r.map(v => `"${String(v).replace(/"/g, '""')}"`).join(',')).join('\r\n');
-    const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv' })); a.download = `briefcase-log-${todayISO()}.csv`; a.click();
-  };
-  $('#mSwitch').onclick = () => {
-    if (S.settings.pin) { const p = prompt('Enter the employer PIN'); if (p !== S.settings.pin) return toast('Wrong PIN'); }
-    if (!confirm('Switch this phone to the other view? Records stay on this phone.')) return;
-    S.role = isBoss() ? 'staff' : 'boss'; save(); current = null; render();
+    dl(new Blob([rows.map(r => r.map(v => `"${String(v).replace(/"/g, '""')}"`).join(',')).join('\r\n')], { type: 'text/csv' }), `briefcase-log-${todayISO()}.csv`);
   };
 }
 
 const VIEWS = { today: viewToday, tasks: viewTasks, log: viewLog, submit: viewSubmit, review: viewReview, more: viewMore };
 
-/* ---------- online status + offline ---------- */
-function net() { const n = $('#netStatus'); n.textContent = navigator.onLine ? 'Online' : 'Offline'; n.style.background = navigator.onLine ? '#ffffff22' : '#a86500'; }
-addEventListener('online', net); addEventListener('offline', net); net();
-addEventListener('hashchange', checkHash);
+/* ---------- start ---------- */
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
-
-render();
-checkHash();
+render(); showSync();
+if (sb) {
+  sb.auth.onAuthStateChange((event, session) => {
+    if (event === 'PASSWORD_RECOVERY') setTimeout(newPasswordSheet, 300);
+    else if (event === 'SIGNED_IN' && session && !S.me) setTimeout(() => startSession(session), 0);
+  });
+  sb.auth.getSession().then(({ data }) => {
+    if (data.session) { if (S.me) { listenLive(); syncNow(); } else startSession(data.session); }
+    else if (S.me && navigator.onLine) { S.me = null; S.role = null; save(); render(); }
+  });
+}

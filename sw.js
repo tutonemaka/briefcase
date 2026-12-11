@@ -1,7 +1,7 @@
 // Briefcase offline cache. Bump VERSION whenever any app file changes.
-const VERSION = 'briefcase-v2';
+const VERSION = 'briefcase-v3';
 const FILES = ['./', 'index.html', 'app.js', 'styles.css', 'manifest.webmanifest',
-  'icons/icon-192.png', 'icons/icon-512.png', 'icons/apple-touch-icon.png', 'icons/maskable-512.png'];
+  'vendor/supabase.js', 'icons/icon-192.png', 'icons/icon-512.png', 'icons/apple-touch-icon.png', 'icons/maskable-512.png'];
 
 self.addEventListener('install', e => {
   e.waitUntil(caches.open(VERSION).then(c => c.addAll(FILES)).then(() => self.skipWaiting()));

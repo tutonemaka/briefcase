@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Briefcase</title>
+<meta name="claude:search" content="Briefcase is a phone app for an office secretary: the employer writes a to-do list, the secretary logs hours with a dial timer, records bank deposits and money handled, and submits a weekly timesheet for review and payment. Navy and gold mobile layout with a round winding dial. Similar to Toggl or a timesheet tracker.">
+<meta name="theme-color" content="#111214">
+<meta name="description" content="Tasks, work hours and weekly timesheets for Semper Fidelis Pacific">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon-192.png">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Briefcase">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand"><img src="icons/icon-192.png" alt=""><div><b>Briefcase</b><small id="whoLabel"></small></div></div>
+  <span id="netStatus" class="pill"></span>
+</header>
+<main id="view"></main>
+<nav id="tabs" class="tabs"></nav>
+<div id="sheet" class="sheet hidden"><div class="sheet-card" id="sheetCard"></div></div>
+<div id="toast" class="toast hidden"></div>
+<script src="app.js"></script>
+</body>
+</html>
